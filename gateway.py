@@ -14,6 +14,7 @@ Auth: bearer token in Authorization header (or ?token= for SSE).
 """
 import functools
 import glob
+import hmac
 import json
 import os
 import re
@@ -30,16 +31,18 @@ from flask import Flask, Response, jsonify, render_template_string, request
 import serial
 
 # ---------- config ----------
-HOME             = Path(__file__).parent
-TOKEN_FILE       = HOME / "token"
+HOME             = Path(os.environ.get("PEN_GATE_HOME", Path(__file__).parent))
+TOKEN_FILE       = Path(os.environ.get("PEN_GATE_TOKEN_FILE", HOME / "token"))
 LOG_DIR          = HOME / "logs"
-RUN_SCRIPT       = HOME / "run_sandboxed.sh"
+RUN_SCRIPT       = Path(os.environ.get("PEN_GATE_RUN_SCRIPT", HOME / "run_sandboxed.sh"))
 PORT_GLOB        = "/dev/ttyACM*"
 BAUD             = 9600
 LISTEN_HOST      = "0.0.0.0"
 LISTEN_PORT      = 5099
 SUBPROCESS_TIMEOUT = 600     # seconds — max wall-clock per /run job
+CANCEL_KILL_GRACE_S = 5.0    # seconds — escalate SIGTERM -> SIGKILL on cancel
 STDOUT_MAX_LINES = 2000      # cap stored stdout to avoid unbounded memory
+MAX_SCRIPT_BYTES = 256 * 1024  # 256 KiB cap on submitted Python scripts
 
 # Camera config
 CAMERA_DEV       = "/dev/video0"
@@ -62,9 +65,11 @@ LOWER_RATE    = 1078
 def get_or_create_token() -> str:
     if TOKEN_FILE.exists():
         return TOKEN_FILE.read_text().strip()
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     tok = secrets.token_hex(32)
-    TOKEN_FILE.write_text(tok)
-    TOKEN_FILE.chmod(0o600)
+    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(tok)
     return tok
 
 TOKEN = get_or_create_token()
@@ -75,7 +80,7 @@ def pulse(pct: int) -> int:
     return int(round(SERVO_MIN + (SERVO_MAX - SERVO_MIN) * pct / 100))
 
 def find_port():
-    ports = glob.glob(PORT_GLOB)
+    ports = sorted(glob.glob(PORT_GLOB))
     return ports[0] if ports else None
 
 def send_cmd(ser, cmd: str) -> str:
@@ -207,10 +212,18 @@ def job_snapshot():
             "cancelled": job_state["cancelled"],
         }
 
+def _current_job_id():
+    with job_state_lock:
+        return job_state["id"]
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
 
 # ---------- audit log ----------
 def audit(event: dict):
-    LOG_DIR.mkdir(exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     event = {"ts": datetime.now(timezone.utc).isoformat(), **event}
     with (LOG_DIR / "gateway.log").open("a") as f:
         f.write(json.dumps(event) + "\n")
@@ -223,11 +236,16 @@ def _provided_token():
         return h[7:]
     return request.args.get("token")
 
+def _is_authorized(provided=None) -> bool:
+    p = _provided_token() if provided is None else provided
+    if not TOKEN or not isinstance(p, str) or not p:
+        return False
+    return hmac.compare_digest(p.encode("utf-8"), TOKEN.encode("utf-8"))
+
 def require_token(f):
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
-        p = _provided_token()
-        if not p or not secrets.compare_digest(p, TOKEN):
+        if not _is_authorized():
             return jsonify({"error": "unauthorized"}), 401
         return f(*args, **kwargs)
     return wrapper
@@ -239,18 +257,31 @@ app = Flask(__name__)
 @app.route("/status")
 @require_token
 def route_status():
-    # If a plot is active it owns the serial port. Probing the EBB now
-    # would open a SECOND handle to /dev/ttyACM0 (check_status sends "V"),
-    # interleaving bytes into the plot's command stream and corrupting it
-    # — pyaxidraw then reports "USB connection to AxiDraw lost" and the
-    # job dies mid-plot. Same USB-contention hazard the camera guards
-    # against. Report status from job state without touching the port.
-    with job_state_lock:
-        job_active = job_state["active"]
-    if job_active:
+    # If a plot is active or another operation holds port_lock (including
+    # post-plot safe_park_after_job), it owns the serial port. Probing the
+    # EBB now would open a SECOND handle to /dev/ttyACM0 (check_status sends
+    # "V"), interleaving bytes into the command stream and corrupting it —
+    # pyaxidraw then reports "USB connection to AxiDraw lost" and the job
+    # dies mid-plot. Guard with port_lock as well as job_state["active"].
+    snap = job_snapshot()
+    if snap["active"]:
         st = {"connected": True, "port": find_port(), "fw": "plotting…"}
-    else:
-        st = check_status()
+        st["job"] = snap
+        return jsonify(st)
+    if not port_lock.acquire(blocking=False):
+        snap = job_snapshot()
+        fw = "plotting…" if snap["active"] else "busy…"
+        st = {"connected": True, "port": find_port(), "fw": fw}
+        st["job"] = snap
+        return jsonify(st)
+    try:
+        snap = job_snapshot()
+        if snap["active"]:
+            st = {"connected": True, "port": find_port(), "fw": "plotting…"}
+        else:
+            st = check_status()
+    finally:
+        port_lock.release()
     st["job"] = job_snapshot()
     return jsonify(st)
 
@@ -258,7 +289,7 @@ def route_status():
 @require_token
 def route_pen_up():
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
     try:
         ok, info = do_pen(1)
         audit({"event": "pen_up", "ok": ok})
@@ -270,7 +301,7 @@ def route_pen_up():
 @require_token
 def route_pen_down():
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
     try:
         ok, info = do_pen(0)
         audit({"event": "pen_down", "ok": ok})
@@ -282,7 +313,7 @@ def route_pen_down():
 @require_token
 def route_motors_off():
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
     try:
         ok, info = do_motors_off()
         audit({"event": "motors_off", "ok": ok})
@@ -294,7 +325,7 @@ def route_motors_off():
 @require_token
 def route_motors_on():
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
     try:
         ok, info = do_motors_on()
         audit({"event": "motors_on", "ok": ok})
@@ -305,15 +336,18 @@ def route_motors_on():
 @app.route("/command/raw", methods=["POST"])
 @require_token
 def route_command_raw():
-    data = request.get_json(silent=True) or {}
+    data = _json_body()
     cmd = data.get("cmd")
-    if not cmd:
+    if not isinstance(cmd, str) or not cmd.strip():
         return jsonify({"error": "cmd (string) required"}), 400
+    cleaned = cmd.rstrip("\r")
+    if "\r" in cleaned or "\n" in cleaned or "\x00" in cleaned:
+        return jsonify({"error": "cmd must be a single line without control characters"}), 400
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
     try:
-        ok, port, resp = do_raw(cmd)
-        audit({"event": "raw", "cmd": cmd, "ok": ok, "response": resp})
+        ok, port, resp = do_raw(cleaned)
+        audit({"event": "raw", "cmd": cleaned, "ok": ok, "response": resp})
         return jsonify({"ok": ok, "port": port, "response": resp})
     finally:
         port_lock.release()
@@ -362,19 +396,21 @@ def route_camera_status():
 
 @app.route("/camera/snapshot.jpg")
 def route_snapshot():
-    p = _provided_token()
-    if not p or not secrets.compare_digest(p, TOKEN):
+    if not _is_authorized():
         return Response("", status=401)
+    size = request.args.get("size", CAMERA_SIZE)
+    if not isinstance(size, str) or not SIZE_PATTERN.match(size):
+        return Response(f"bad size {size!r}", status=400, mimetype="text/plain")
     # Serial and camera share a USB bus on the RPi. Doing both at once
     # destabilizes the bus and drops the EBB mid-plot ("USB connection
-    # to AxiDraw lost"). Refuse camera captures while a plot is active.
+    # to AxiDraw lost"). Refuse camera captures while a plot or serial
+    # operation is active.
     with job_state_lock:
         job_active = job_state["active"]
-    if job_active:
+    if job_active or port_lock.locked():
         return Response("plot in progress — camera paused", status=503,
                         mimetype="text/plain",
                         headers={"Retry-After": "5"})
-    size = request.args.get("size", CAMERA_SIZE)
     jpg, err = capture_snapshot(size)
     if jpg is None:
         return Response(f"camera error: {err}", status=500, mimetype="text/plain")
@@ -403,77 +439,183 @@ def _append_stdout(line: str):
         if len(job_state["stdout"]) > STDOUT_MAX_LINES:
             job_state["stdout"] = job_state["stdout"][-STDOUT_MAX_LINES:]
 
-def run_worker(script: str, job_id: str):
-    """Runs in a thread. Owns port_lock for the entire subprocess lifetime."""
-    proc = subprocess.Popen(
-        [str(RUN_SCRIPT)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1,
-    )
-    with job_state_lock:
-        job_state["proc"] = proc
+def _terminate_proc(proc):
     try:
-        proc.stdin.write(script)
-        proc.stdin.close()
-    except BrokenPipeError:
+        proc.terminate()
+    except OSError:
         pass
 
-    # Read stdout live so /events can stream it
-    start = time.monotonic()
-    for line in iter(proc.stdout.readline, ""):
-        _append_stdout(line.rstrip("\n"))
-        if time.monotonic() - start > SUBPROCESS_TIMEOUT:
+def _kill_proc(proc):
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+def _escalate_cancel(proc):
+    if proc.poll() is None:
+        _append_stdout("[gateway] cancel grace expired, killing")
+        _kill_proc(proc)
+
+def _request_cancel(proc):
+    _terminate_proc(proc)
+    t = threading.Timer(CANCEL_KILL_GRACE_S, _escalate_cancel, args=(proc,))
+    t.daemon = True
+    t.start()
+    return t
+
+def run_worker(script: str, job_id: str):
+    """Runs in a thread. Owns port_lock for the entire subprocess lifetime."""
+    timer = None
+    proc = None
+    exit_code = -1
+    was_cancelled = False
+    try:
+        with job_state_lock:
+            if job_state["cancelled"]:
+                was_cancelled = True
+                exit_code = -15
+                job_state["exit_code"] = exit_code
+                job_state["ended"] = datetime.now(timezone.utc).isoformat()
+                job_state["active"] = False
+                job_state["proc"] = None
+                return
+
+        try:
+            proc = subprocess.Popen(
+                [str(RUN_SCRIPT)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+            )
+        except OSError as e:
+            _append_stdout(f"[gateway] spawn error: {e}")
+            with job_state_lock:
+                was_cancelled = job_state["cancelled"]
+                job_state["exit_code"] = -1
+                job_state["ended"] = datetime.now(timezone.utc).isoformat()
+                job_state["active"] = False
+                job_state["proc"] = None
+            return
+
+        with job_state_lock:
+            job_state["proc"] = proc
+            already_cancelled = job_state["cancelled"]
+        if already_cancelled:
+            _request_cancel(proc)
+
+        timed_out = threading.Event()
+        def _on_timeout():
+            timed_out.set()
             _append_stdout(f"[gateway] TIMEOUT after {SUBPROCESS_TIMEOUT}s, killing")
-            proc.kill()
-            break
+            _kill_proc(proc)
 
-    proc.wait()
-    with job_state_lock:
-        job_state["exit_code"] = proc.returncode
-        job_state["ended"]     = datetime.now(timezone.utc).isoformat()
-        job_state["active"]    = False
-        job_state["proc"]      = None
-    audit({"event": "run_end", "job_id": job_id, "exit_code": proc.returncode,
-           "cancelled": job_state["cancelled"]})
+        timer = threading.Timer(SUBPROCESS_TIMEOUT, _on_timeout)
+        timer.daemon = True
+        timer.start()
 
-    # Safe-exit hook: raise the pen, then de-energize the steppers so
-    # the motors don't hold torque, waste power, or heat up while idle.
-    safe_park_after_job()
-    port_lock.release()
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(script)
+                proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+        # Read stdout live so /events can stream it
+        if proc.stdout is not None:
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    _append_stdout(line.rstrip("\n"))
+                    if timed_out.is_set():
+                        break
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+        with job_state_lock:
+            was_cancelled = job_state["cancelled"]
+        if was_cancelled and proc.poll() is None:
+            try:
+                proc.wait(timeout=CANCEL_KILL_GRACE_S)
+            except subprocess.TimeoutExpired:
+                _append_stdout("[gateway] cancel grace expired, killing")
+                _kill_proc(proc)
+                proc.wait()
+        else:
+            proc.wait()
+
+        exit_code = proc.returncode
+        with job_state_lock:
+            was_cancelled = job_state["cancelled"]
+            job_state["exit_code"] = exit_code
+            job_state["ended"]     = datetime.now(timezone.utc).isoformat()
+            job_state["active"]    = False
+            job_state["proc"]      = None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        with job_state_lock:
+            if job_state["active"]:
+                job_state["exit_code"] = exit_code
+                job_state["ended"] = datetime.now(timezone.utc).isoformat()
+                job_state["active"] = False
+            job_state["proc"] = None
+            was_cancelled = job_state["cancelled"]
+        try:
+            audit({"event": "run_end", "job_id": job_id, "exit_code": exit_code,
+                   "cancelled": was_cancelled})
+        except Exception:
+            pass
+        # Safe-exit hook: raise the pen, then de-energize the steppers so
+        # the motors don't hold torque, waste power, or heat up while idle.
+        safe_park_after_job()
+        port_lock.release()
 
 @app.route("/run", methods=["POST"])
 @require_token
 def route_run():
-    data = request.get_json(silent=True) or {}
+    data = _json_body()
     script = data.get("script")
     if not isinstance(script, str) or not script.strip():
         return jsonify({"error": "script (string) required"}), 400
+    if "\x00" in script:
+        return jsonify({"error": "script must not contain NUL bytes"}), 400
+    if len(script.encode("utf-8")) > MAX_SCRIPT_BYTES:
+        return jsonify({"error": f"script exceeds {MAX_SCRIPT_BYTES} byte limit"}), 413
     if not port_lock.acquire(blocking=False):
-        return jsonify({"error": "busy", "job": job_state["id"]}), 409
-    job_id = uuid.uuid4().hex[:8]
-    _reset_job(job_id)
-    audit({"event": "run_start", "job_id": job_id, "script_size": len(script)})
-    threading.Thread(target=run_worker, args=(script, job_id), daemon=True).start()
+        return jsonify({"error": "busy", "job": _current_job_id()}), 409
+    try:
+        job_id = uuid.uuid4().hex[:8]
+        _reset_job(job_id)
+        audit({"event": "run_start", "job_id": job_id, "script_size": len(script)})
+        threading.Thread(target=run_worker, args=(script, job_id), daemon=True).start()
+    except Exception:
+        with job_state_lock:
+            job_state["active"] = False
+            job_state["proc"] = None
+        port_lock.release()
+        raise
     return jsonify({"job_id": job_id}), 202
 
 @app.route("/run/cancel", methods=["POST"])
 @require_token
 def route_cancel():
     with job_state_lock:
-        proc = job_state["proc"]
-        if not proc or not job_state["active"]:
+        if not job_state["active"]:
             return jsonify({"error": "no active job"}), 400
         job_state["cancelled"] = True
-    proc.terminate()
-    audit({"event": "cancel", "job_id": job_state["id"]})
+        proc = job_state["proc"]
+        job_id = job_state["id"]
+    if proc is not None:
+        _request_cancel(proc)
+    audit({"event": "cancel", "job_id": job_id})
     return jsonify({"ok": True})
 
 
 # ---------- SSE: live stdout stream ----------
 @app.route("/events")
 def route_events():
-    p = _provided_token()
-    if not p or not secrets.compare_digest(p, TOKEN):
+    if not _is_authorized():
         return Response("", status=401)
 
     def generate():
